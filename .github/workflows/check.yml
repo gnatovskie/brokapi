@@ -1,0 +1,47 @@
+# The full check of the repository, tools/check: fmt, clippy, the tests, the doctests, rustdoc, the examples, the book, the
+# files for AI agents, the Python extension and its tests. Started by a push to main and by hand (Actions -> check -> Run
+# workflow).
+#
+# Everything runs against the in-process imitations of the brokers (crates/mocks): no network to the brokers, no money.
+# PyPI is the only network the check uses: the first run of tools/check makes a virtualenv with maturin, pytest and pdoc.
+name: check
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: check-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_INCREMENTAL: "0"
+  # The runner has a small disk: tools/check deletes the test programs after the steps that ran them.
+  BROKAPI_CHECK_TRIM: "1"
+
+jobs:
+  check:
+    name: tools/check
+    runs-on: ubuntu-latest
+    # A full run takes about a quarter of an hour on 4 cores. A hung test must end the job, not hold the machine.
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v6
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+      - uses: Swatinem/rust-cache@v2
+      - uses: actions/setup-python@v6
+        with:
+          python-version: "3.12"
+      - name: Install mdBook and mdbook-mermaid
+        uses: taiki-e/install-action@v2
+        with:
+          tool: mdbook@0.5.4,mdbook-mermaid@0.17.1
+      - name: Run tools/check
+        run: tools/check

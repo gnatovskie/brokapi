@@ -22,7 +22,20 @@
 # against the in-process broker imitations (crate brokapi-mocks): no network, no money.
 # CARGO_INCREMENTAL=0 is the default here to keep target/ small. On a machine with a small disk BROKAPI_CHECK_TRIM=1 also
 # deletes the test programs of cargo after the steps that ran them (they are most of target/ and are built again by the next run).
+#
+# On a shared machine the check gives way to everything else: the lowest CPU and disk priority, and half of the cores
+# (CARGO_BUILD_JOBS and RUST_TEST_THREADS, set them to change it). In CI (variable CI) it runs at full speed.
 set -euo pipefail
+if [ -z "${CI:-}" ] && [ -z "${BROKAPI_CHECK_YIELDS:-}" ]; then
+    export BROKAPI_CHECK_YIELDS=1
+    cores=$(nproc 2>/dev/null || getconf _NPROCESSORS_ONLN 2>/dev/null || echo 2)
+    export CARGO_BUILD_JOBS="${CARGO_BUILD_JOBS:-$(( (cores + 1) / 2 ))}"
+    export RUST_TEST_THREADS="${RUST_TEST_THREADS:-$CARGO_BUILD_JOBS}"
+    if command -v ionice >/dev/null 2>&1; then
+        exec nice -n 19 ionice -c 2 -n 7 "$0" "$@"
+    fi
+    exec nice -n 19 "$0" "$@"
+fi
 cd "$(dirname "$0")/.."
 export CARGO_INCREMENTAL="${CARGO_INCREMENTAL:-0}"
 export PATH="$HOME/.local/bin:$PATH" # mdbook lives here on the build machines

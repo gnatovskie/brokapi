@@ -10,7 +10,7 @@ use brokapi_bybit::limits::default_limits;
 use brokapi_bybit::util::instrument_id;
 use brokapi_bybit::{MarketDataConfig, MarketDataConnector, UserDataConfig, UserDataConnector};
 use brokapi_bybit_protocol::config::BybitConfig;
-use brokapi_bybit_protocol::http::models::CreateOrderRequest;
+use brokapi_bybit_protocol::http::models::{AmendOrderRequest, CreateOrderRequest};
 use brokapi_core::{
     ClientOrderId, Decimal, Envelope, Error, Event, ExecutionSource, InstrumentId, InstrumentKind,
     InstrumentQuery, InstrumentSource, MarketDataSource, OrderBook, OrderBookSource, OrderExecutor,
@@ -477,6 +477,71 @@ async fn an_order_is_found_by_its_cid_working_filled_and_cancelled() {
         Err(Error::Rejected { code, .. }) => assert_eq!(code, brokapi_core::NOT_FOUND),
         other => panic!("{other:?}"),
     }
+    ud.shutdown(ShutdownMode::Immediate).await;
+}
+
+#[tokio::test]
+async fn the_order_reports_the_weighted_average_of_its_fills() {
+    let server = MockServer::start(Arc::default()).await;
+    let (ud, _rx) = ud(&server).await;
+    ud.reconcile(&[]).await.unwrap();
+    let order = PlaceOrderRequest {
+        qty: Qty::from(100),
+        ..limit_buy(Price::from(101))
+    };
+    let cid = order.cid.hyphenated().to_string();
+    ud.place(order).await.unwrap();
+    let raw = ud.raw();
+    let read_order = || async {
+        let link_id = cid.as_str();
+        raw.call("GetOpenOrders", |http| async move {
+            http.get_open_orders(
+                "linear",
+                Some("MOCKUSDT"),
+                None,
+                None,
+                Some(link_id),
+                1,
+                None,
+            )
+            .await
+        })
+        .await
+        .unwrap()
+        .list
+        .remove(0)
+    };
+
+    assert_eq!(read_order().await.avg_price, None);
+
+    server.fill(&cid, Qty::from(30), Price::from(99));
+    let partial = read_order().await;
+    assert_eq!(partial.leaves_qty, Some(dec!(70)));
+    assert_eq!(partial.cum_exec_qty, dec!(30));
+    assert_eq!(partial.avg_price, Some(dec!(99)));
+
+    let amend = AmendOrderRequest {
+        category: "linear".into(),
+        symbol: "MOCKUSDT".into(),
+        order_link_id: Some(cid.clone()),
+        price: Some(dec!(100)),
+        ..AmendOrderRequest::default()
+    };
+    raw.call_command("AmendOrder", |http| async move {
+        http.amend_order(&amend).await
+    })
+    .await
+    .unwrap();
+    let amended = read_order().await;
+    assert_eq!(amended.price, Some(dec!(100)));
+    assert_eq!(amended.avg_price, Some(dec!(99)));
+
+    server.fill(&cid, Qty::from(70), Price::from(100));
+    let filled = read_order().await;
+    assert_eq!(filled.leaves_qty, Some(dec!(0)));
+    assert_eq!(filled.cum_exec_qty, dec!(100));
+    assert_eq!(filled.avg_price, Some(dec!(99.7)));
+    assert_eq!(filled.price, Some(dec!(100)));
     ud.shutdown(ShutdownMode::Immediate).await;
 }
 

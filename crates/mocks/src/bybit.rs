@@ -173,6 +173,7 @@ struct MockOrder {
     trigger_direction: i64,
     qty: Decimal,
     filled: Decimal,
+    executed_value: Decimal,
     created: i64,
     updated: i64,
 }
@@ -198,7 +199,7 @@ impl MockOrder {
             "orderStatus": self.status,
             "cancelType": if matches!(self.status.as_str(), "Cancelled" | "Deactivated") { "CancelByUser" } else { "UNKNOWN" },
             "rejectReason": "EC_NoError",
-            "avgPrice": if self.filled.is_zero() { "".to_string() } else { self.price.unwrap_or_default().to_string() },
+            "avgPrice": if self.filled.is_zero() { "".to_string() } else { (self.executed_value / self.filled).to_string() },
             "leavesQty": (self.qty - self.filled).to_string(),
             "cumExecQty": self.filled.to_string(),
             "timeInForce": if self.kind == "Market" { "IOC" } else { "GTC" },
@@ -436,8 +437,8 @@ impl MockServer {
     }
 
     /// Executes `qty` units of the order `key` (its `orderLinkId`, which is the client order id, or its number) of the
-    /// default account at `price`: the order becomes partly filled or filled, a fill is recorded, the events go to the
-    /// sockets of the account. Returns the id of the fill.
+    /// default account at `price`. The order reports the quantity-weighted average price of its fills, and the order
+    /// and execution events go to the sockets of the account. Returns the id of the fill.
     pub fn fill(&self, key: &str, qty: Qty, price: Price) -> String {
         self.fill_for(DEFAULT_KEY, key, qty, price)
     }
@@ -451,7 +452,9 @@ impl MockServer {
         let no = b.next_trade;
         let o = &mut b.orders[idx];
         assert!(o.working(), "fill: order is not active");
-        o.filled = (o.filled + qty).min(o.qty);
+        let filled = (o.filled + qty).min(o.qty);
+        o.executed_value += (filled - o.filled) * price;
+        o.filled = filled;
         o.price = o.price.or(Some(price));
         o.status = if o.filled >= o.qty {
             "Filled"
@@ -1241,6 +1244,7 @@ fn create_order(b: &mut Book, owner: &str, v: &Value) -> Response {
         trigger_direction: v["triggerDirection"].as_i64().unwrap_or(0),
         qty,
         filled: Decimal::ZERO,
+        executed_value: Decimal::ZERO,
         created: now,
         updated: now,
     };

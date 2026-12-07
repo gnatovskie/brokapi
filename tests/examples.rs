@@ -163,3 +163,25 @@ async fn research_engine_downloads_a_year_records_and_replays() {
     assert_eq!(r.live_stats, r.replay_stats);
     assert!(!r.replay_stats.books.is_empty());
 }
+
+#[path = "../examples/cost_stress.rs"]
+mod cost_stress;
+
+#[tokio::test(flavor = "multi_thread")]
+async fn cost_stress_grid_break_even_and_partial_vwap() {
+    let r = cost_stress::run().await;
+    assert_eq!(r.grid.len(), 4);
+    assert!(
+        r.grid[0].pf > 1.0,
+        "base must be profitable before slippage"
+    );
+    assert!(r.break_even_bps.is_some(), "grid must cross PF=1");
+    assert!(
+        r.s2a_vwap_ok,
+        "partials must report volume-weighted average"
+    );
+    assert!(
+        r.s2b_amend_ok,
+        "amend of the remainder must keep VWAP; shared replace stays Unsupported"
+    );
+}

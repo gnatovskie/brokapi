@@ -185,3 +185,24 @@ async fn cost_stress_grid_break_even_and_partial_vwap() {
         "amend of the remainder must keep VWAP; shared replace stays Unsupported"
     );
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn cost_stress_s5_cut_reconnect_reconcile() {
+    let r = cost_stress::run_s5().await;
+    assert!(
+        r.reconnected_subs >= 2,
+        "both private subscriptions must report Reconnected: {r:?}"
+    );
+    assert!(
+        r.confirmed_ok,
+        "reconcile after the cut must confirm the resting order and see no foreign: {r:?}"
+    );
+    assert!(
+        r.ghost_ok,
+        "a cid unknown to the broker must land in closed_offline with empty confirmed: {r:?}"
+    );
+    assert!(
+        r.fill_after_cut_ok,
+        "executions must flow again after the cut: {r:?}"
+    );
+}

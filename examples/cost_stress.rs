@@ -313,3 +313,68 @@ async fn main() {
         r.break_even_bps, r.s2a_vwap_ok, r.s2b_amend_ok
     );
 }
+
+// ---- S5 (increment 2): socket cut -> Reconnected -> reconcile. Metrics stay in the example. ----
+#[derive(Debug)]
+pub struct S5Report {
+    pub reconnected_subs: usize,
+    pub confirmed_ok: bool,
+    pub ghost_ok: bool,
+    pub fill_after_cut_ok: bool,
+}
+
+impl S5Report {
+    pub fn ok(&self) -> bool {
+        self.reconnected_subs >= 2 && self.confirmed_ok && self.ghost_ok && self.fill_after_cut_ok
+    }
+}
+
+pub async fn run_s5() -> S5Report {
+    let (_opts, server, ud, mut rx) = start().await;
+    let id = brokapi::bybit::util::instrument_id("MOCKUSDT", "linear");
+    let c = ClientOrderId::new_v4();
+    ud.place(PlaceOrderRequest {
+        cid: c,
+        instrument: id.clone(),
+        side: Side::Sell,
+        order_type: OrderType::Limit,
+        qty: Qty::from(dec!(10)),
+        price: Some(Price::new(dec!(99.9))),
+    })
+    .await
+    .expect("s5 place");
+    server.cut_event_sockets();
+    let mut subs: Vec<_> = Vec::new();
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    while subs.len() < 2 {
+        match tokio::time::timeout_at(deadline, rx.recv()).await {
+            Ok(Some(env)) => {
+                if let Event::Reconnected { sub, .. } = env.payload
+                    && !subs.contains(&sub)
+                {
+                    subs.push(sub);
+                }
+            }
+            _ => break,
+        }
+    }
+    let report = ud.reconcile(&[c]).await.expect("s5 reconcile");
+    let confirmed_ok = report.confirmed.iter().any(|s| s.cid == c)
+        && report.closed_offline.is_empty()
+        && report.foreign.is_empty();
+    let ghost = ClientOrderId::new_v4();
+    let g = ud.reconcile(&[ghost]).await.expect("s5 reconcile ghost");
+    let ghost_ok = g.closed_offline.contains(&ghost) && g.confirmed.is_empty();
+    server.fill(
+        &c.hyphenated().to_string(),
+        Qty::from(dec!(10)),
+        Price::new(dec!(99.9)),
+    );
+    let (_, q, _) = fills_for(&mut rx, c, 10.0).await;
+    S5Report {
+        reconnected_subs: subs.len(),
+        confirmed_ok,
+        ghost_ok,
+        fill_after_cut_ok: q == 10.0,
+    }
+}

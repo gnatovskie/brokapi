@@ -329,7 +329,7 @@ pub struct S5Report {
     pub fill_after_cut_ok: bool,
     /// No `Execution` event while the socket is down.
     pub offline_silent: bool,
-    /// The order filled while offline is in `closed_offline`.
+    /// After `Reconnected`, reconcile puts the order filled while offline in `closed_offline`.
     pub offline_closed: bool,
     /// Fill history holds exactly one fill of that order.
     pub offline_history_ok: bool,
@@ -426,8 +426,9 @@ pub async fn run_s5() -> S5Report {
     );
     let (_, q, _) = fills_for(&mut rx, c, 10.0).await;
 
-    // Offline fill: the order fills while the socket is held down. Reconcile must find it
-    // and the fill history must hold it; reconnecting must not invent an event for it.
+    // Offline fill: the order fills while the socket is held down. After `Reconnected` the
+    // robot reconciles: the order must be closed and the fill history must hold the fill;
+    // reconnecting must not replay or invent an event for it.
     let o = place_resting(&ud).await;
     opts.refuse_ws_login.store(true, Ordering::SeqCst);
     server.cut_event_sockets();
@@ -438,6 +439,8 @@ pub async fn run_s5() -> S5Report {
         Price::new(dec!(99.9)),
     );
     let leaked = execs_within(&mut rx, o, 300).await;
+    opts.refuse_ws_login.store(false, Ordering::SeqCst);
+    let (subs_offline, mut replayed) = wait_reconnected(&mut rx, 2, o).await;
     let offline = ud.reconcile(&[o]).await.expect("s5 reconcile offline");
     let offline_closed = offline.closed_offline.contains(&o) && offline.confirmed.is_empty();
     let all = brokapi::core::TimeRange::new(
@@ -446,8 +449,6 @@ pub async fn run_s5() -> S5Report {
     );
     let history = ud.executions(all).await.expect("s5 executions");
     let offline_history_ok = history.iter().filter(|e| e.cid == Some(o)).count() == 1;
-    opts.refuse_ws_login.store(false, Ordering::SeqCst);
-    let (subs_offline, mut replayed) = wait_reconnected(&mut rx, 2, o).await;
     replayed += execs_within(&mut rx, o, 300).await;
 
     S5Report {

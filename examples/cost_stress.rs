@@ -312,30 +312,49 @@ async fn main() {
         "break_even={:?} s2a={} s2b={}",
         r.break_even_bps, r.s2a_vwap_ok, r.s2b_amend_ok
     );
+    let s5 = run_s5().await;
+    eprintln!("s5 ok={} {s5:?}", s5.ok());
 }
 
 // ---- S5 (increment 2): socket cut -> Reconnected -> reconcile. Metrics stay in the example. ----
 #[derive(Debug)]
 pub struct S5Report {
+    /// Distinct private subscriptions that reported `Reconnected` after each cut.
     pub reconnected_subs: usize,
+    /// Reconcile after a quiet cut confirms the resting order, nothing closed or foreign.
     pub confirmed_ok: bool,
+    /// A cid the broker never saw lands in `closed_offline`; the resting order is `foreign`.
     pub ghost_ok: bool,
+    /// A fill after the reconnect arrives as an event.
     pub fill_after_cut_ok: bool,
+    /// No `Execution` event while the socket is down.
+    pub offline_silent: bool,
+    /// The order filled while offline is in `closed_offline`.
+    pub offline_closed: bool,
+    /// Fill history holds exactly one fill of that order.
+    pub offline_history_ok: bool,
+    /// Reconnecting does not replay or invent an `Execution` for that fill.
+    pub offline_no_invented: bool,
 }
 
 impl S5Report {
     pub fn ok(&self) -> bool {
-        self.reconnected_subs >= 2 && self.confirmed_ok && self.ghost_ok && self.fill_after_cut_ok
+        self.reconnected_subs >= 2
+            && self.confirmed_ok
+            && self.ghost_ok
+            && self.fill_after_cut_ok
+            && self.offline_silent
+            && self.offline_closed
+            && self.offline_history_ok
+            && self.offline_no_invented
     }
 }
 
-pub async fn run_s5() -> S5Report {
-    let (_opts, server, ud, mut rx) = start().await;
-    let id = brokapi::bybit::util::instrument_id("MOCKUSDT", "linear");
+async fn place_resting(ud: &UserDataConnector) -> ClientOrderId {
     let c = ClientOrderId::new_v4();
     ud.place(PlaceOrderRequest {
         cid: c,
-        instrument: id.clone(),
+        instrument: brokapi::bybit::util::instrument_id("MOCKUSDT", "linear"),
         side: Side::Sell,
         order_type: OrderType::Limit,
         qty: Qty::from(dec!(10)),
@@ -343,38 +362,102 @@ pub async fn run_s5() -> S5Report {
     })
     .await
     .expect("s5 place");
-    server.cut_event_sockets();
-    let mut subs: Vec<_> = Vec::new();
+    c
+}
+
+/// Reads events until `want` distinct subscriptions report `Reconnected`, counting the
+/// `Execution` events of `cid` seen meanwhile.
+async fn wait_reconnected(
+    rx: &mut mpsc::Receiver<Envelope>,
+    want: usize,
+    cid: ClientOrderId,
+) -> (usize, usize) {
+    let mut subs = Vec::new();
+    let mut execs = 0;
     let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
-    while subs.len() < 2 {
+    while subs.len() < want {
         match tokio::time::timeout_at(deadline, rx.recv()).await {
-            Ok(Some(env)) => {
-                if let Event::Reconnected { sub, .. } = env.payload
-                    && !subs.contains(&sub)
-                {
-                    subs.push(sub);
-                }
-            }
+            Ok(Some(env)) => match env.payload {
+                Event::Reconnected { sub, .. } if !subs.contains(&sub) => subs.push(sub),
+                Event::Execution(e) if e.cid == Some(cid) => execs += 1,
+                _ => {}
+            },
             _ => break,
         }
     }
+    (subs.len(), execs)
+}
+
+/// Counts the `Execution` events of `cid` that arrive within `ms`.
+async fn execs_within(rx: &mut mpsc::Receiver<Envelope>, cid: ClientOrderId, ms: u64) -> usize {
+    let mut n = 0;
+    let deadline = tokio::time::Instant::now() + Duration::from_millis(ms);
+    while let Ok(Some(env)) = tokio::time::timeout_at(deadline, rx.recv()).await {
+        if let Event::Execution(e) = env.payload
+            && e.cid == Some(cid)
+        {
+            n += 1;
+        }
+    }
+    n
+}
+
+pub async fn run_s5() -> S5Report {
+    use std::sync::atomic::Ordering;
+    let (opts, server, ud, mut rx) = start().await;
+
+    // Quiet cut: nothing happens while the socket is down.
+    let c = place_resting(&ud).await;
+    server.cut_event_sockets();
+    let (subs_quiet, _) = wait_reconnected(&mut rx, 2, c).await;
     let report = ud.reconcile(&[c]).await.expect("s5 reconcile");
     let confirmed_ok = report.confirmed.iter().any(|s| s.cid == c)
         && report.closed_offline.is_empty()
         && report.foreign.is_empty();
     let ghost = ClientOrderId::new_v4();
     let g = ud.reconcile(&[ghost]).await.expect("s5 reconcile ghost");
-    let ghost_ok = g.closed_offline.contains(&ghost) && g.confirmed.is_empty();
+    let ghost_ok = g.closed_offline.contains(&ghost)
+        && g.confirmed.is_empty()
+        && g.foreign.iter().any(|s| s.cid == c);
     server.fill(
         &c.hyphenated().to_string(),
         Qty::from(dec!(10)),
         Price::new(dec!(99.9)),
     );
     let (_, q, _) = fills_for(&mut rx, c, 10.0).await;
+
+    // Offline fill: the order fills while the socket is held down. Reconcile must find it
+    // and the fill history must hold it; reconnecting must not invent an event for it.
+    let o = place_resting(&ud).await;
+    opts.refuse_ws_login.store(true, Ordering::SeqCst);
+    server.cut_event_sockets();
+    brokapi_mocks::time::wait_until("private sockets down", || opts.event_sockets() == 0).await;
+    server.fill(
+        &o.hyphenated().to_string(),
+        Qty::from(dec!(10)),
+        Price::new(dec!(99.9)),
+    );
+    let leaked = execs_within(&mut rx, o, 300).await;
+    let offline = ud.reconcile(&[o]).await.expect("s5 reconcile offline");
+    let offline_closed = offline.closed_offline.contains(&o) && offline.confirmed.is_empty();
+    let all = brokapi::core::TimeRange::new(
+        brokapi::core::UnixNanos::ZERO,
+        brokapi::core::UnixNanos(i64::MAX),
+    );
+    let history = ud.executions(all).await.expect("s5 executions");
+    let offline_history_ok = history.iter().filter(|e| e.cid == Some(o)).count() == 1;
+    opts.refuse_ws_login.store(false, Ordering::SeqCst);
+    let (subs_offline, mut replayed) = wait_reconnected(&mut rx, 2, o).await;
+    replayed += execs_within(&mut rx, o, 300).await;
+
     S5Report {
-        reconnected_subs: subs.len(),
+        reconnected_subs: subs_quiet.min(subs_offline),
         confirmed_ok,
         ghost_ok,
         fill_after_cut_ok: q == 10.0,
+        offline_silent: leaked == 0,
+        offline_closed,
+        offline_history_ok,
+        offline_no_invented: replayed == 0,
     }
 }

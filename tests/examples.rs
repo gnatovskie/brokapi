@@ -205,4 +205,21 @@ async fn cost_stress_s5_cut_reconnect_reconcile() {
         r.fill_after_cut_ok,
         "executions must flow again after the cut: {r:?}"
     );
+    assert!(
+        r.offline_silent,
+        "no fill event may arrive while the socket is down: {r:?}"
+    );
+    assert!(
+        r.offline_closed,
+        "an order filled while offline must land in closed_offline: {r:?}"
+    );
+    assert!(
+        r.offline_history_ok,
+        "the fill history must hold the offline fill exactly once: {r:?}"
+    );
+    assert!(
+        r.offline_no_invented,
+        "reconnecting must not replay or invent the offline fill: {r:?}"
+    );
+    assert!(r.ok(), "{r:?}");
 }

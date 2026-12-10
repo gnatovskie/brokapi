@@ -223,3 +223,37 @@ async fn cost_stress_s5_cut_reconnect_reconcile() {
     );
     assert!(r.ok(), "{r:?}");
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn cost_stress_s6_refusals_and_rate_limits() {
+    let r = cost_stress::run_s6().await;
+    assert!(
+        r.rejected_code_ok,
+        "REJECT_PRICE must be Rejected bybit_110003: {r:?}"
+    );
+    assert!(
+        r.rejected_not_unknown,
+        "a broker refusal must not be Unknown: {r:?}"
+    );
+    assert!(
+        r.refused_not_created,
+        "the refused order must not exist at the broker: {r:?}"
+    );
+    assert!(
+        r.instrument_not_blocked,
+        "a refusal must not lock the instrument: {r:?}"
+    );
+    assert!(
+        r.broker_rate_limited,
+        "order book read under 429 must be RateLimited: {r:?}"
+    );
+    assert!(
+        r.broker_retry_after_ok,
+        "RateLimited must carry a positive retry_after: {r:?}"
+    );
+    assert!(
+        r.broker_read_after_wait_ok,
+        "read after retry_after must pass: {r:?}"
+    );
+    assert!(r.ok(), "{r:?}");
+}

@@ -462,3 +462,101 @@ pub async fn run_s5() -> S5Report {
         offline_no_invented: replayed == 0,
     }
 }
+
+// ---- S6 (increment 3): refusals and rate limits. Metrics stay in the example. ----
+#[derive(Debug)]
+pub struct S6Report {
+    pub rejected_code_ok: bool,
+    pub rejected_not_unknown: bool,
+    pub refused_not_created: bool,
+    pub instrument_not_blocked: bool,
+    pub broker_rate_limited: bool,
+    pub broker_retry_after_ok: bool,
+    pub broker_read_after_wait_ok: bool,
+}
+
+impl S6Report {
+    pub fn ok(&self) -> bool {
+        self.rejected_code_ok
+            && self.rejected_not_unknown
+            && self.refused_not_created
+            && self.instrument_not_blocked
+            && self.broker_rate_limited
+            && self.broker_retry_after_ok
+            && self.broker_read_after_wait_ok
+    }
+}
+
+pub async fn run_s6() -> S6Report {
+    let (opts, _server, ud, _rx) = start().await;
+    let id = brokapi::bybit::util::instrument_id("MOCKUSDT", "linear");
+
+    // Rejected: price outside the band (conformance REJECT_PRICE = 13.37), retCode 110003.
+    let bad = ClientOrderId::new_v4();
+    let refused = ud
+        .place(PlaceOrderRequest {
+            cid: bad,
+            instrument: id.clone(),
+            side: Side::Sell,
+            order_type: OrderType::Limit,
+            qty: Qty::from(dec!(10)),
+            price: Some(Price::new(dec!(13.37))),
+        })
+        .await;
+    let rejected_not_unknown = !matches!(refused, Err(brokapi::core::Error::Unknown));
+    let rejected_code_ok = matches!(
+        &refused,
+        Err(brokapi::core::Error::Rejected { code, .. }) if code == "bybit_110003"
+    );
+    let rep = ud.reconcile(&[bad]).await.expect("s6 reconcile refused");
+    let refused_not_created = rep.closed_offline.contains(&bad) && rep.confirmed.is_empty();
+    let good = ClientOrderId::new_v4();
+    let accepted = ud
+        .place(PlaceOrderRequest {
+            cid: good,
+            instrument: id,
+            side: Side::Sell,
+            order_type: OrderType::Limit,
+            qty: Qty::from(dec!(10)),
+            price: Some(Price::new(dec!(99.9))),
+        })
+        .await;
+    let instrument_not_blocked = accepted.is_ok();
+
+    // Broker 429 on the order book read: wait retry_after, window passes, read succeeds.
+    opts.enable_rate_limit_order_book();
+    let rl = ud
+        .raw()
+        .call("GetOrderbook", |http| async move {
+            http.get_order_book("linear", "MOCKUSDT", Some(1)).await
+        })
+        .await;
+    let (broker_rate_limited, broker_retry_after_ok) = match &rl {
+        Err(brokapi::core::Error::RateLimited { retry_after }) => {
+            (true, *retry_after > Duration::ZERO)
+        }
+        _ => (false, false),
+    };
+    if let Err(brokapi::core::Error::RateLimited { retry_after }) = &rl {
+        tokio::time::sleep(*retry_after).await;
+    }
+    opts.rate_limit_order_book
+        .store(false, std::sync::atomic::Ordering::Relaxed);
+    let after = ud
+        .raw()
+        .call("GetOrderbook", |http| async move {
+            http.get_order_book("linear", "MOCKUSDT", Some(1)).await
+        })
+        .await;
+    let broker_read_after_wait_ok = after.is_ok();
+
+    S6Report {
+        rejected_code_ok,
+        rejected_not_unknown,
+        refused_not_created,
+        instrument_not_blocked,
+        broker_rate_limited,
+        broker_retry_after_ok,
+        broker_read_after_wait_ok,
+    }
+}

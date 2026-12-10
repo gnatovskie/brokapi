@@ -269,3 +269,17 @@ async fn cost_stress_s3_entry_delay_one_bar() {
     );
     assert!(r.ok(), "{r:?}");
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn cost_stress_s4_queue_cancel_trade() {
+    let r = cost_stress::run_s4().await;
+    assert!(
+        r.queue_ok,
+        "queue-ahead must be visible in the snapshot: {r:?}"
+    );
+    assert!(
+        r.frac_ok,
+        "filled fraction must equal the scenario ground truth: {r:?}"
+    );
+    assert!(r.ok(), "{r:?}");
+}

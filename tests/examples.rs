@@ -257,3 +257,15 @@ async fn cost_stress_s6_refusals_and_rate_limits() {
     );
     assert!(r.ok(), "{r:?}");
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn cost_stress_s3_entry_delay_one_bar() {
+    let r = cost_stress::run_s3().await;
+    assert!(r.immediate_vwap > 0.0, "immediate fill must arrive: {r:?}");
+    assert!(r.delayed_vwap > 0.0, "delayed fill must arrive: {r:?}");
+    assert!(
+        (r.delay_bps - 10.0).abs() < 1e-3,
+        "delayed entry must cost the scenario 10 bps: {r:?}"
+    );
+    assert!(r.ok(), "{r:?}");
+}

@@ -560,3 +560,66 @@ pub async fn run_s6() -> S6Report {
         broker_read_after_wait_ok,
     }
 }
+// ---- S3 (increment 4): entry delay one bar, next bar fed by the scenario. Metrics stay in the example. ----
+#[derive(Debug)]
+pub struct S3Report {
+    pub immediate_vwap: f64,
+    pub delayed_vwap: f64,
+    pub delay_bps: f64,
+    pub delay_cost_ok: bool,
+}
+
+impl S3Report {
+    pub fn ok(&self) -> bool {
+        self.delay_cost_ok
+    }
+}
+
+pub async fn run_s3() -> S3Report {
+    let (_opts, server, ud, mut rx) = start().await;
+    let id = brokapi::bybit::util::instrument_id("MOCKUSDT", "linear");
+    // Bar t (signal): immediate entry at 100.
+    let c0 = ClientOrderId::new_v4();
+    ud.place(PlaceOrderRequest {
+        cid: c0,
+        instrument: id.clone(),
+        side: Side::Buy,
+        order_type: OrderType::Market,
+        qty: Qty::from(dec!(10)),
+        price: None,
+    })
+    .await
+    .expect("s3 immediate place");
+    server.fill(
+        &c0.hyphenated().to_string(),
+        Qty::from(dec!(10)),
+        Price::new(dec!(100)),
+    );
+    let (v0, _, _) = fills_for(&mut rx, c0, 10.0).await;
+    // Bar t+1 fed by the scenario: price moved 10 bps adverse; delayed entry fills there.
+    let c1 = ClientOrderId::new_v4();
+    ud.place(PlaceOrderRequest {
+        cid: c1,
+        instrument: id,
+        side: Side::Buy,
+        order_type: OrderType::Market,
+        qty: Qty::from(dec!(10)),
+        price: None,
+    })
+    .await
+    .expect("s3 delayed place");
+    server.fill(
+        &c1.hyphenated().to_string(),
+        Qty::from(dec!(10)),
+        Price::new(dec!(100.1)),
+    );
+    let (v1, _, _) = fills_for(&mut rx, c1, 10.0).await;
+    let delay_bps = (v1 - v0) / v0 * 1e4;
+    let delay_cost_ok = v0 > 0.0 && v1 > 0.0 && (delay_bps - 10.0).abs() < 1e-3;
+    S3Report {
+        immediate_vwap: v0,
+        delayed_vwap: v1,
+        delay_bps,
+        delay_cost_ok,
+    }
+}

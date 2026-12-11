@@ -623,3 +623,118 @@ pub async fn run_s3() -> S3Report {
         delay_cost_ok,
     }
 }
+// ---- S4 (increment 5): queue as scenario, cancel/trade prints. Metrics stay in the example. ----
+#[derive(Debug)]
+pub struct S4Report {
+    pub queue_ahead: f64,
+    pub queue_total: f64,
+    pub filled_frac: f64,
+    pub expected_frac: f64,
+    pub queue_ok: bool,
+    pub frac_ok: bool,
+}
+
+impl S4Report {
+    pub fn ok(&self) -> bool {
+        self.queue_ok && self.frac_ok
+    }
+}
+
+/// Ground truth: does the queue ahead of us get consumed (trades) or removed (cancels)
+/// enough for our lot to fill? The mock does not model the market; the script is the truth.
+fn queue_fills(ahead: f64, our: f64, events: &[(&str, f64)]) -> bool {
+    let mut ahead = ahead;
+    let mut ours = 0.0_f64;
+    for (kind, v) in events {
+        if *kind == "cancel" {
+            ahead = (ahead - v).max(0.0);
+        } else {
+            let mut consume = *v;
+            if ahead > 0.0 {
+                let take = ahead.min(consume);
+                ahead -= take;
+                consume -= take;
+            }
+            ours = (ours + consume).min(our);
+        }
+    }
+    ours >= our
+}
+
+pub async fn run_s4() -> S4Report {
+    let (_opts, server, ud, mut rx) = start().await;
+    let id = brokapi::bybit::util::instrument_id("MOCKUSDT", "linear");
+    let (tx_md, _rx_md) = mpsc::channel(256);
+    let md = brokapi::bybit::MarketDataConnector::start(
+        brokapi::bybit::MarketDataConfig::new(
+            BybitConfig::for_mock(DEFAULT_KEY, SECRET, &server.http_base),
+            "cost-stress-s4-md",
+        ),
+        BrokerLimiter::new(&default_limits()),
+        tx_md,
+    )
+    .await
+    .expect("s4 md start");
+    let book = brokapi::core::OrderBookSource::order_book(&md, &id, 5)
+        .await
+        .expect("s4 book");
+    let (bids, asks) = match &book {
+        brokapi::core::OrderBook::Snapshot { bids, asks, .. } => (bids, asks),
+        _ => panic!("s4 expected snapshot"),
+    };
+    let bid = bids.first().expect("s4 bid level");
+    let ask = asks.first().expect("s4 ask level");
+    let bid_p = bid.price.to_f64_lossy();
+    let ask_p = ask.price.to_f64_lossy();
+    let ahead = bid.qty.to_f64_lossy();
+    let our = 10.0_f64;
+    // Three scripts: (kind, volume). Ground truth decides whether we fill.
+    let scripts: Vec<Vec<(&str, f64)>> = vec![
+        vec![("trade", ahead + our)],
+        vec![("cancel", ahead), ("trade", our)],
+        vec![("trade", ahead * 0.5)],
+    ];
+    let mut filled = 0_usize;
+    for (i, script) in scripts.iter().enumerate() {
+        // A fresh resting order per scenario: a filled order is not active any more.
+        let c = ClientOrderId::new_v4();
+        ud.place(PlaceOrderRequest {
+            cid: c,
+            instrument: id.clone(),
+            side: Side::Buy,
+            order_type: OrderType::Limit,
+            qty: Qty::from(dec!(10)),
+            price: Some(bid.price),
+        })
+        .await
+        .expect("s4 place");
+        for (kind, v) in script {
+            if *kind == "trade" {
+                server.push_public_event(&format!(
+                    r#"{{"topic":"publicTrade.MOCKUSDT","type":"snapshot","ts":0,"data":[{{"T":0,"s":"MOCKUSDT","S":"Buy","v":"{v}","p":"{bid_p}","L":"PlusTick","i":"t{i}","BT":false,"RPI":false,"seq":1}}]}}"#
+                ));
+            } else {
+                server.push_public_event(&format!(
+                    r#"{{"topic":"orderbook.5.MOCKUSDT","type":"snapshot","ts":0,"data":{{"s":"MOCKUSDT","b":[["{bid_p}","{}"]],"a":[["{ask_p}","1"]],"u":1,"seq":8}},"cts":0}}"#,
+                    (ahead - v).max(0.0)
+                ));
+            }
+        }
+        if queue_fills(ahead, our, script) {
+            filled += 1;
+            server.fill(&c.hyphenated().to_string(), Qty::from(dec!(10)), bid.price);
+            let (_, q, _) = fills_for(&mut rx, c, 10.0).await;
+            assert!(q == 10.0, "s4 script {i} said fill but no event");
+        }
+    }
+    let filled_frac = filled as f64 / scripts.len() as f64;
+    let expected_frac = 2.0 / 3.0;
+    S4Report {
+        queue_ahead: ahead,
+        queue_total: ahead + our,
+        filled_frac,
+        expected_frac,
+        queue_ok: ahead > 0.0,
+        frac_ok: (filled_frac - expected_frac).abs() < 1e-9,
+    }
+}
